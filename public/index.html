@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live-seuranta</title>
+<style>
+  :root { --bg:#0f1216; --card:#1a1f26; --text:#e8ecf1; --muted:#8b95a3; --accent:#2f80ed; --alert:#e5484d; --ok:#30a46c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:16px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; border-bottom:1px solid #262c35; position:sticky; top:0; background:var(--bg); z-index:1; }
+  h1 { font-size:18px; margin:0 auto 0 0; }
+  label { color:var(--muted); display:flex; align-items:center; gap:6px; }
+  input[type=number] { width:56px; background:var(--card); color:var(--text); border:1px solid #333b46; border-radius:6px; padding:4px 6px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:7px 12px; cursor:pointer; font:inherit; }
+  button.secondary { background:#2a313b; }
+  #status { color:var(--muted); font-size:13px; padding:8px 16px; }
+  main { padding:0 16px 32px; display:grid; gap:8px; }
+  h2 { font-size:14px; color:var(--muted); margin:16px 0 4px; font-weight:600; }
+  .m { display:grid; grid-template-columns: 70px 1fr auto; gap:12px; align-items:center; background:var(--card); border-radius:8px; padding:10px 12px; border-left:4px solid transparent; text-decoration:none; color:inherit; }
+  .m .time { font-variant-numeric: tabular-nums; font-weight:700; font-size:17px; }
+  .m .per { font-size:12px; color:var(--muted); }
+  .m .teams { min-width:0; }
+  .m .teams div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .m .lg { font-size:12px; color:var(--muted); }
+  .m .sc { font-variant-numeric: tabular-nums; font-weight:700; font-size:17px; text-align:right; }
+  .m.alert { border-left-color:var(--alert); background:#3a1d20; animation: pulse 1.2s ease-in-out 6; }
+  .m.alert .time { color:#ff8b8e; }
+  @keyframes pulse { 50% { background:#5a2328; } }
+  .empty { color:var(--muted); padding:16px 0; }
+  #banner { display:none; background:var(--alert); color:#fff; padding:10px 16px; font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚽ Veikkaus live-veto: seuranta</h1>
+  <label>Hälytä kun 2. puoliajalla yli <input id="minute" type="number" min="46" max="120" value="80"> min</label>
+  <label><input id="sound" type="checkbox" checked> Ääni</label>
+  <button id="enable">Salli ilmoitukset ja ääni</button>
+  <button id="test" class="secondary">Testaa hälytys</button>
+</header>
+<div id="banner"></div>
+<div id="status">Haetaan…</div>
+<main>
+  <h2>Hälyttävät ottelut</h2>
+  <div id="alerts"></div>
+  <h2>Muut live-ottelut</h2>
+  <div id="others"></div>
+</main>
+
+<script>
+const POLL_MS = 15000;
+const PERIODS = { FIRST_HALF:'1. puoliaika', HALF_TIME:'Puoliaika', SECOND_HALF:'2. puoliaika',
+  EXTRA_TIME_FIRST_HALF:'Jatkoaika 1', EXTRA_TIME_SECOND_HALF:'Jatkoaika 2', PENALTIES:'Rangaistuspotkut', FULL_TIME:'Päättynyt' };
+
+const $ = (id) => document.getElementById(id);
+const minuteInput = $('minute'), soundInput = $('sound');
+try { minuteInput.value = localStorage.getItem('minute') || 80; soundInput.checked = localStorage.getItem('sound') !== '0'; } catch {}
+minuteInput.onchange = () => { try { localStorage.setItem('minute', minuteInput.value); } catch {} render(); };
+soundInput.onchange = () => { try { localStorage.setItem('sound', soundInput.checked ? '1' : '0'); } catch {} };
+
+let matches = [];
+let lastFetch = null;
+const alerted = new Set(); // ottelut, joista on jo hälytetty
+
+// --- Ääni (Web Audio, ei tiedostoja). Selain vaatii klikkauksen ennen ääntä. ---
+let audio;
+function beep() {
+  if (!soundInput.checked) return;
+  try {
+    audio = audio || new AudioContext();
+    if (audio.state === 'suspended') audio.resume();
+    [0, 0.25, 0.5].forEach((t, i) => {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = i === 2 ? 1320 : 880;
+      g.gain.setValueAtTime(0.0001, audio.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(0.4, audio.currentTime + t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + t + 0.2);
+      o.connect(g).connect(audio.destination);
+      o.start(audio.currentTime + t); o.stop(audio.currentTime + t + 0.22);
+    });
+  } catch {}
+}
+
+function updateEnableButton() {
+  const granted = 'Notification' in window && Notification.permission === 'granted';
+  $('enable').style.display = granted && audio && audio.state === 'running' ? 'none' : '';
+}
+$('enable').onclick = async () => {
+  audio = audio || new AudioContext();
+  await audio.resume();
+  if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+  updateEnableButton();
+};
+document.addEventListener('click', () => { if (audio && audio.state === 'suspended') audio.resume(); }, { once: true });
+
+function notify(m) {
+  const title = `${m.home} – ${m.away}  ${fmtTime(clockSeconds(m.clock))}`;
+  const body = `${m.scoreHome ?? '-'}–${m.scoreAway ?? '-'} · ${m.league}`;
+  beep();
+  const banner = $('banner');
+  banner.textContent = `🔔 ${title}  (${body})`;
+  banner.style.display = 'block';
+  document.title = '🔔 ' + title;
+  if ('Notification' in window && Notification.permission === 'granted') {
+    const n = new Notification('Yli ' + minuteInput.value + ' min: ' + title, { body, tag: m.id, requireInteraction: true });
+    n.onclick = () => { window.focus(); window.open(m.url, '_blank'); n.close(); };
+  }
+}
+$('test').onclick = () => notify({ id:'test', home:'Testi FC', away:'Esimerkki United', scoreHome:1, scoreAway:1,
+  country:'Suomi', league:'Testisarja', url:'https://www.veikkaus.fi/fi/pitkaveto/in-play',
+  clock:{ offset: 81*60, lastUpdate: new Date().toISOString(), state:'STOPPED' } });
+
+// --- Sama logiikka kuin lib/veikkaus.js:ssä ---
+function clockSeconds(clock, now = Date.now()) {
+  if (!clock || typeof clock.offset !== 'number') return null;
+  let s = clock.offset;
+  if (clock.state === 'RUNNING' && clock.lastUpdate) s += Math.max(0, (now - Date.parse(clock.lastUpdate)) / 1000);
+  return Math.floor(s);
+}
+const isAlert = (m) => { const s = clockSeconds(m.clock); return m.period === 'SECOND_HALF' && s !== null && s > Number(minuteInput.value) * 60; };
+const fmtTime = (s) => s === null ? '–' : `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+
+function card(m, alert) {
+  const s = clockSeconds(m.clock);
+  return `<a class="m${alert ? ' alert' : ''}" href="${esc(m.url)}" target="_blank" rel="noopener">
+    <div><div class="time">${m.period === 'HALF_TIME' ? 'TAUKO' : fmtTime(s)}</div><div class="per">${esc(PERIODS[m.period] || m.period || '')}</div></div>
+    <div class="teams"><div>${esc(m.home)}</div><div>${esc(m.away)}</div><div class="lg">${esc(m.league)}</div></div>
+    <div class="sc"><div>${m.scoreHome ?? ''}</div><div>${m.scoreAway ?? ''}</div></div>
+  </a>`;
+}
+
+function render() {
+  const a = [], o = [];
+  for (const m of matches) {
+    if (isAlert(m)) {
+      a.push(m);
+      if (!alerted.has(m.id)) { alerted.add(m.id); notify(m); }
+    } else o.push(m);
+  }
+  const byTime = (x, y) => (clockSeconds(y.clock) ?? -1) - (clockSeconds(x.clock) ?? -1);
+  $('alerts').innerHTML = a.sort(byTime).map((m) => card(m, true)).join('') || '<div class="empty">Ei juuri nyt.</div>';
+  $('others').innerHTML = o.sort(byTime).map((m) => card(m, false)).join('') || '<div class="empty">Ei käynnissä olevia otteluita.</div>';
+  if (!a.length) { document.title = 'Live-seuranta'; $('banner').style.display = 'none'; }
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/live', { cache: 'no-store' });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    matches = j.matches;
+    lastFetch = new Date();
+    $('status').textContent = `${matches.length} live-ottelua · päivitetty ${lastFetch.toLocaleTimeString('fi-FI')} · päivittyy ${POLL_MS / 1000} s välein`;
+  } catch (e) {
+    $('status').textContent = `Haku epäonnistui (${e.message}). Yritetään uudelleen…`;
+  }
+  render();
+}
+
+poll();
+setInterval(poll, POLL_MS);
+setInterval(render, 1000); // kello juoksee sekunnin tarkkuudella hakujen välissä
+updateEnableButton();
+</script>
+</body>
+</html>
